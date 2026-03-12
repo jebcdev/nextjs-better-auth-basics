@@ -1,0 +1,164 @@
+// =============================================================================
+// SCHEMA DE PRISMA — Next.js + Better Auth + SQLite
+//
+// Este archivo define la estructura completa de la base de datos.
+// Better Auth genera y gestiona estos modelos automáticamente; modificar
+// solo los campos de negocio propios (p. ej. `role` en User).
+//
+// Convenciones:
+// - Nombres de modelos en PascalCase → tablas en snake_case (via @@map)
+// - Campos en camelCase → columnas en snake_case (via @map)
+// - IDs son strings (CUID/UUID generados por better-auth, no autoincrement)
+//
+// Documentación: https://pris.ly/d/prisma-schema
+// =============================================================================
+
+// =============================================================================
+// GENERADOR DE CLIENTE
+// =============================================================================
+
+generator client {
+  provider = "prisma-client"
+  // Salida personalizada fuera de node_modules para facilitar imports tipados
+  // desde @/generated/prisma en lugar de @prisma/client
+  output   = "../src/generated/prisma"
+}
+
+// =============================================================================
+// FUENTE DE DATOS
+// =============================================================================
+
+datasource db {
+  provider = "sqlite"
+  // La URL se lee de la variable de entorno DATABASE_URL definida en .env
+  // Ejemplo: DATABASE_URL="file:./dev.db"
+}
+
+// =============================================================================
+// ENUMS
+// =============================================================================
+
+/// Roles de acceso disponibles en el sistema.
+/// Gestionados por el plugin `admin` de better-auth.
+/// El valor por defecto al registrar un usuario es USER.
+enum Role {
+  /// Acceso total — puede gestionar usuarios, banear y cambiar roles
+  ADMIN
+  /// Usuario estándar autenticado
+  USER
+  /// Acceso de solo lectura o invitado (sin cuenta completa)
+  GUEST
+}
+
+// =============================================================================
+// MODELOS
+// =============================================================================
+
+/// Usuario del sistema. Núcleo del modelo de autenticación.
+/// Better Auth crea y actualiza este registro automáticamente al registrar
+/// o autenticar usuarios. El campo `role` es un additionalField personalizado.
+model User {
+  id            String    @id
+  /// Nivel de acceso del usuario — ver enum Role
+  role          Role      @default(USER)
+  name          String
+  email         String
+  /// true si el usuario confirmó su email (actualmente deshabilitado en auth.ts)
+  emailVerified Boolean   @default(false) @map("email_verified")
+  /// URL de la imagen de perfil (opcional — puede venir de OAuth o subida manual)
+  image         String?
+  /// Indica si el usuario fue suspendido por un administrador
+  banned        Boolean?  @default(false)
+  /// Motivo del ban registrado por el administrador
+  banReason     String?   @map("ban_reason")
+  /// Fecha de expiración del ban — null significa ban permanente
+  banExpires    DateTime? @map("ban_expires")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  /// Se actualiza automáticamente en cada modificación al registro
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  // Relaciones — un usuario puede tener múltiples sesiones y cuentas activas
+  sessions Session[]
+  accounts Account[]
+
+  /// El email debe ser único en toda la tabla — es el identificador de login
+  @@unique([email])
+  @@map("users")
+}
+
+/// Sesión activa de un usuario autenticado.
+/// Better Auth crea una sesión por cada inicio de sesión exitoso y la invalida
+/// al hacer sign-out o cuando expira (`expiresAt`).
+model Session {
+  id        String   @id
+  /// Fecha y hora en que la sesión deja de ser válida
+  expiresAt DateTime @map("expires_at")
+  /// Token opaco de sesión almacenado en cookie HttpOnly en el cliente
+  token     String
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  /// IP del cliente al momento de crear la sesión (puede ser null en localhost)
+  ipAddress String?  @map("ip_address")
+  /// Cadena User-Agent del navegador o cliente HTTP
+  userAgent String?  @map("user_agent")
+  userId    String   @map("user_id")
+  /// Cascade: al eliminar el usuario se eliminan todas sus sesiones
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// El token debe ser único — es el identificador de la sesión en la cookie
+  @@unique([token])
+  /// Índice para acelerar las consultas de sesiones por usuario
+  @@index([userId])
+  @@map("sessions")
+}
+
+/// Cuenta de autenticación vinculada a un usuario.
+/// Soporta múltiples proveedores por usuario (credentials, Google, GitHub, etc.).
+/// Para el proveedor "credentials" se almacena el hash de la contraseña en `password`.
+model Account {
+  id                    String    @id
+  /// ID del usuario en el proveedor externo (sub de OAuth, email para credentials)
+  accountId             String    @map("account_id")
+  /// Identificador del proveedor: "credentials", "google", "github", etc.
+  providerId            String    @map("provider_id")
+  userId                String    @map("user_id")
+  /// Cascade: al eliminar el usuario se eliminan todas sus cuentas vinculadas
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Token de acceso OAuth (null para credentials)
+  accessToken           String?   @map("access_token")
+  /// Token de refresco OAuth para obtener nuevos access tokens
+  refreshToken          String?   @map("refresh_token")
+  /// ID Token OpenID Connect (presente en proveedores como Google)
+  idToken               String?   @map("id_token")
+  accessTokenExpiresAt  DateTime? @map("access_token_expires_at")
+  refreshTokenExpiresAt DateTime? @map("refresh_token_expires_at")
+  /// Permisos OAuth solicitados al proveedor (ej: "openid profile email")
+  scope                 String?
+  /// Hash bcrypt de la contraseña — solo presente cuando providerId = "credentials"
+  password              String?
+  createdAt             DateTime  @default(now()) @map("created_at")
+  updatedAt             DateTime  @updatedAt @map("updated_at")
+
+  /// Índice para acelerar la carga de todas las cuentas de un usuario
+  @@index([userId])
+  @@map("accounts")
+}
+
+/// Token de verificación de email o recuperación de contraseña.
+/// Better Auth genera estos registros para flujos que requieren confirmación
+/// fuera de banda (email verification, password reset, magic links).
+model Verification {
+  id         String   @id
+  /// Identificador del recurso a verificar (email del usuario, número de teléfono, etc.)
+  identifier String
+  /// Valor secreto del token enviado al usuario por email u otro canal
+  value      String
+  /// Fecha de expiración — tokens vencidos deben rechazarse y eliminarse
+  expiresAt  DateTime @map("expires_at")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  /// Índice para buscar tokens vigentes por identifier eficientemente
+  @@index([identifier])
+  @@map("verifications")
+}
